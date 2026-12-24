@@ -1,5 +1,7 @@
 # 千羽下载器 · Qianyu Downloader
 
+> **下载 / Download**：[Release v3.0 · Windows x64 安装包](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest)　｜　免安装版直接取仓库里的 `千羽下载器.exe`
+
 轻量多协议下载客户端，Python + Tkinter 单文件实现，Windows 下可打包为免安装 exe。
 A lightweight multi-protocol download client built with Python + Tkinter, packaged as a portable single-file exe for Windows.
 
@@ -41,7 +43,7 @@ qianyu-downloader/
 
 ### 未入库的两个大件
 - `amule/`：eD2k 引擎，官方 aMule 3.2.0 Windows x64 便携版，解压后保持 `amule\amule-portable-x64\bin\` 结构（里面需有 `amuled.exe`、`amulecmd.exe`）
-- `安装包/`：安装与卸载程序产物（约 78 MB），体积过大不入仓，可在 Releases 分发
+- `安装包/`：安装与卸载程序产物（约 78 MB），体积过大不入仓，已在 [Release v3.0](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest) 分发
 
 > 没有 `amule/` 时程序不会假激活：ed2k 任务会红字提示「缺少内置 eD2k 引擎」。
 
@@ -67,9 +69,12 @@ python dlx.py
 pyinstaller --noconfirm --onefile --windowed --name "QianyuDownloader" --icon app.ico dlx.py
 ```
 
+### Download
+See [Release v3.0](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest) for the Windows x64 installer, or grab the portable `千羽下载器.exe` from this repository.
+
 ### Not committed
 - `amule/`: the eD2k engine — official aMule 3.2.0 Windows x64 portable build, keep the `amule\amule-portable-x64\bin\` layout (`amuled.exe`, `amulecmd.exe`)
-- `安装包/`: installer / uninstaller output (~78 MB), distribute through Releases
+- `安装包/`: installer / uninstaller output (~78 MB), distributed through [Release v3.0](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest)
 
 > Without `amule/` the app does not fake anything: ed2k tasks report “missing built-in eD2k engine” in red.
 
