@@ -18,7 +18,7 @@ import tkinter as tk
 from tkinter import filedialog
 
 APP_NAME = "千羽下载器"
-APP_VER = "3.0"
+APP_VER = "3.2"
 APP_EXE = "千羽下载器.exe"
 PUBLISHER = "Qianyu Studio"
 UNINST_NAME = "卸载 千羽下载器.exe"
@@ -621,9 +621,12 @@ class Setup(tk.Tk):
         tk.Label(body, text=err or "%s 已从这台电脑上移除。" % APP_NAME, bg=BG, fg=TEXT, anchor="w",
                  justify="left", font=("Microsoft YaHei UI", 9)).place(x=74, y=38, width=470)
         if not err:
-            tk.Label(body, text="残留目录会在几秒后自动删除，可以直接关闭此窗口。",
+            tk.Label(body, text="窗口将在 2 秒后自动关闭，随后删除残留目录。",
                      bg=BG, fg=SUB, font=("Microsoft YaHei UI", 8)).place(x=74, y=96)
         self.footer([("关闭", self.destroy, "primary", 96)])
+        if not err:
+            # 自动关窗退出，清理批处理才能删掉安装目录里的卸载程序本体
+            self.after(2000, self.destroy)
 
     # ---------- 工具 ----------
     def clear(self):

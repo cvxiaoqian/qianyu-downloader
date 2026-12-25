@@ -14,6 +14,8 @@ import socket
 import subprocess
 import threading
 import traceback
+import ctypes
+import random
 import urllib.request
 import urllib.error
 from urllib.parse import urlparse, unquote, quote
@@ -33,6 +35,35 @@ DATA_DIR = os.path.join(BASE_DIR, "data")
 CFG_PATH = os.path.join(DATA_DIR, "config.json")
 TASKS_PATH = os.path.join(DATA_DIR, "tasks.json")
 ICON_PATH = os.path.join(DATA_DIR, "blank.ico")
+SOUND_PATH = os.path.join(BASE_DIR, "done.mp3")
+
+
+def play_done_sound():
+    """下载完成提示音：优先播放 done.mp3（这首歌前 2 秒），失败退回系统提示音"""
+    try:
+        if not CFG_CACHE.get("sound", True):
+            return
+    except Exception:
+        pass
+    try:
+        if os.path.exists(SOUND_PATH):
+            winmm = ctypes.WinDLL("winmm")
+            mci = winmm.mciSendStringW
+            alias = "qydone%d" % random.randint(1000, 999999)
+            if mci('open "%s" type mpegvideo alias %s' % (SOUND_PATH, alias),
+                   None, 0, None) == 0:
+                mci("play %s" % alias, None, 0, None)
+                threading.Timer(3.2, lambda: mci("close %s" % alias,
+                                                 None, 0, None)).start()
+                return
+    except Exception:
+        pass
+    try:
+        import winsound
+        winsound.MessageBeep(0x00000040)
+    except Exception:
+        pass
+
 LOGO_PATH = os.path.join(BASE_DIR, "logo.png")
 
 GREEN = "#12b76a"
@@ -288,6 +319,46 @@ def merge_cfg(raw):
     return cfg
 
 
+def _bdecode(data, i=0):
+    """极简 bencode 解码（只用来读 .torrent 的 info.name）"""
+    c = data[i:i + 1]
+    if c == b"d":
+        i += 1
+        out = {}
+        while data[i:i + 1] not in (b"e", b""):
+            k, i = _bdecode(data, i)
+            out[k], i = _bdecode(data, i)
+        return out, i + 1
+    if c == b"l":
+        i += 1
+        out = []
+        while data[i:i + 1] not in (b"e", b""):
+            v, i = _bdecode(data, i)
+            out.append(v)
+        return out, i + 1
+    if c == b"i":
+        j = data.index(b"e", i)
+        return int(data[i + 1:j]), j + 1
+    j = data.index(b":", i)
+    n = int(data[i:j])
+    return data[j + 1:j + 1 + n], j + 1 + n
+
+
+def torrent_name(path):
+    """读 .torrent 内部 info.name（读不到就返回空串）"""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(8 * 1024 * 1024)
+        d, _ = _bdecode(raw, 0)
+        info = d.get(b"info") or {}
+        nm = info.get(b"name") or b""
+        if isinstance(nm, bytes):
+            nm = nm.decode("utf-8", "replace")
+        return str(nm).strip()
+    except Exception:
+        return ""
+
+
 def link_kind(url):
     """链接类型：magnet / torrent / ed2k / ftp / http / bad"""
     u = (url or "").strip()
@@ -303,6 +374,10 @@ def link_kind(url):
     if low.startswith(("http://", "https://")):
         p = urlparse(u).path.lower()
         return "torrent" if p.endswith(".torrent") else "http"
+    # 本地种子文件（工具栏导入 / 拖入 / 双击关联 传进来的都是本地路径）
+    if low.endswith(".torrent") and (os.path.isabs(u) or os.path.exists(u)
+                                     or "\\" in u or "/" in u):
+        return "torrent"
     return "bad"
 
 
@@ -1354,11 +1429,7 @@ class Task(object):
             self.finished = time.time()
             self.downloaded = max(self.downloaded, sz)
             self.speed = 0
-            try:
-                import winsound
-                winsound.MessageBeep(0x00000040)
-            except Exception:
-                pass
+            play_done_sound()
         except Exception:
             self.status = "error"
             self.error = traceback.format_exc(limit=1).strip().splitlines()[-1]
@@ -1704,6 +1775,7 @@ class Ed2kTask(object):
             self.downloaded = max(self.downloaded, int(self.total * pct / 100.0))
         if st in ("completed", "completing"):
             if self.status != "done":
+                play_done_sound()
                 self._finalize_file()
             self.status = "done"
             self._sync_size()
@@ -1724,7 +1796,43 @@ class Ed2kTask(object):
             self.note = "等待有效源，找到源后自动开始"
 
 
-class BtTask(object):
+BT_TRACKERS = (
+    "udp://tracker.opentrackr.org:1337/announce,udp://open.demonii.com:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,udp://exodus.desync.com:6969/announce,udp://tracker.openbittorrent.com:6969/announce,http://tracker.openbittorrent.com:80/announce,udp://tracker.dler.org:6969/announce,udp://tracker.tiny-vps.com:6969/announce"
+)
+
+
+def kill_aria2(*matches):
+    """结束残留的 aria2c 进程。
+    不快的原因是：应用被强杀/重连时旧 aria2 还活着，两个进程抢同一批分片和
+    同一个 .aria2 控制文件，结果就是速度长期 0、进度反复“校验”。
+    不给 matches 时只清掉本程序目录下启动的 aria2（启动时的孤儿清理）。"""
+    if os.name != "nt":
+        return
+    try:
+        exe = (ARIA.exe() or "").lower()
+        cond = []
+        if exe:
+            cond.append("($_.ExecutablePath -and "
+                        "$_.ExecutablePath.ToLower() -eq '%s')" % exe)
+        for m in matches:
+            m = (m or "").strip()
+            if m:
+                cond.append('($_.CommandLine -like "*%s*")' % m.replace('"', ""))
+        if not cond:
+            return
+        ps = ('$p = Get-CimInstance Win32_Process -Filter "Name=\'aria2c.exe\'"; '
+              'if ($p) { $p | Where-Object { %s } | ForEach-Object { '
+              'Stop-Process -Id $_.ProcessId -Force '
+              '-ErrorAction SilentlyContinue } }' % " -or ".join(cond))
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                        "-Command", ps], capture_output=True, text=True,
+                       timeout=25,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        pass
+
+
+class BtTask(Task):
     """BT / 磁力 / 种子任务（内置 aria2 引擎下载）"""
     kind = "bt"
 
@@ -1815,9 +1923,14 @@ class BtTask(object):
                 "--seed-time=0", "--bt-max-peers=128",
                 "--enable-dht=true", "--enable-peer-exchange=true",
                 "--follow-torrent=true", "--file-allocation=none",
+                "--disk-cache=64M",
                 "--auto-file-renaming=false", "--console-log-level=notice",
                 "--summary-interval=1", "--max-tries=5", "--retry-wait=2",
                 "--bt-tracker-connect-timeout=15",
+                "--bt-tracker", BT_TRACKERS,
+                # 端口交给 aria2 自己在 6881-6999 里找空闲的：
+                # 写死一个端口会让并发任务互相抢，抢不到的那个直接报错退出
+                "--listen-port=6881-6999", "--dht-listen-port=6881-6999",
                 "--user-agent", UA]
         if ARIA.proxy:
             args += ["--all-proxy", ARIA.proxy]
@@ -1825,6 +1938,10 @@ class BtTask(object):
             args += ["--max-overall-download-limit", str(int(ARIA.limit) * 1024)]
         if ARIA.bt_port:
             args += ["--listen-port", str(int(ARIA.bt_port))]
+        # 重连的奇数轮加协议加密：部分地区运营商/DCI 会掐 BT 明文，
+        # 加密后往往就能拿到数据；下一轮再回退明文，两种都试一遍
+        if int(getattr(self, "_retry_n", 0) or 0) % 2 == 1:
+            args += ["--bt-force-encryption=true"]
         return args
 
     def _folder_size(self):
@@ -1850,6 +1967,10 @@ class BtTask(object):
             return "连接超时：网络不通，或需要填代理"
         if "could not resolve" in t or "name resolution" in t:
             return "域名解析失败"
+        if "errorcode=13" in t:
+            return ("续传记录（.aria2）丢了，而目录里已经有文件，为免误删已停下。"
+                    "请到下载目录确认后再决定：留着文件就手动补回 .aria2，"
+                    "或删掉这个任务重新开始。")
         if "errorcode=9" in t or "not enough" in t:
             return "磁盘空间不足"
         if "errorcode=24" in t or "forbidden" in t or "401" in t or "403" in t:
@@ -1866,6 +1987,9 @@ class BtTask(object):
                 self.status = "error"
                 self.error = "缺少 aria2c.exe（BT 引擎组件丢失）"
                 return
+            # 先清掉同一任务/同一目录的残留 aria2，否则两个进程抢同一批文件，
+            # 表现就是“连着一堆节点但速度一直是 0”
+            kill_aria2(self.path, self.src, os.path.basename(self.path or ""))
             self._files = []
             self._multi = False
             flags = 0x08000000 if sys.platform == "win32" else 0
@@ -1888,7 +2012,11 @@ class BtTask(object):
             threading.Thread(target=reader, daemon=True).start()
             errs = []
             last_t = time.time()
-            last_sz = self._folder_size()
+            last_sz = 0
+            last_walk = 0.0
+            stall_t = 0.0
+            prev_dl = 0
+            prev_t = time.time()
             while True:
                 if self._gen != gen:
                     break
@@ -1898,25 +2026,130 @@ class BtTask(object):
                     ln = ""
                 if ln is None:
                     break
+                ln_txt = (ln or "").strip()
+                if "Checksum:" in ln_txt:
+                    # aria2 在核对本地已有分片：这段时间没有下载速度，
+                    # 绝不能被“卡住”逻辑杀掉，否则会一遍遍重头校验
+                    self._checking = True
+                    stall_t = 0.0
+                    self._stalled = False
+                    self.speed = 0.0
+                    cm = re.search(r"Checksum:#\w+ ([\d.]+)([KMGTP]?i?B)/"
+                                   r"([\d.]+)([KMGTP]?i?B)", ln_txt)
+                    if cm:
+                        self.note = ("正在校验已有数据 %s%s / %s%s（校验完会自动开始下）"
+                                     % (cm.group(1), cm.group(2),
+                                        cm.group(3), cm.group(4)))
+                    else:
+                        self.note = "正在校验已有数据（校验完会自动开始下）"
                 now = time.time()
                 if now - last_t >= 1.0:
-                    sz = self._folder_size()
-                    self.downloaded = max(self.downloaded, sz)
-                    self.speed = max(0.0, (sz - last_sz) / (now - last_t))
-                    last_sz, last_t = sz, now
+                    last_t = now
+                    # 优先用 aria2 自己报的“已下载字节”算速度：比扫目录差值平滑得多，
+                    # 也不会因为大盘上 108 个文件的元数据延迟而一顿一顿
+                    ref = int(getattr(self, "_dl_ref", 0) or 0)
+                    dt = now - prev_t
+                    raw = 0.0
+                    if ref > 0:
+                        # aria2 自报的字节是准的：直接采用（允许变小），
+                        # 否则任务重建后旧的高值会一直挂着
+                        self.downloaded = ref
+                        if dt > 0.2:
+                            raw = max(0.0, (ref - prev_dl) / dt)
+                        prev_dl, prev_t = ref, now
+                    else:
+                        # 兜底：3 秒才扫一次目录（频繁扫盘会让数字忽高忽低）
+                        # BT 任务不用目录大小：aria2 会先把文件长度展开到全尺寸，
+                        # 那样显示的“已下载”是虚高的，只有它自报的字节才准
+                        if now - last_walk >= 3.0 and not isinstance(self, BtTask):
+                            sz = self._folder_size()
+                            last_walk = now
+                            if sz > self.downloaded:
+                                self.downloaded = sz
+                            if last_sz and dt > 0.2:
+                                raw = max(0.0, (sz - last_sz) / dt)
+                            last_sz = sz
+                            prev_t = now
+                    self.speed = self.speed * 0.55 + raw * 0.45 if self.speed else raw
+                    if raw <= 0.5 and self.speed < 0.5:
+                        self.speed = 0.0
+                    if getattr(self, "_checking", False):
+                        stall_t = 0.0
+                    elif self.speed > 0.5:
+                        self._stalled = False
+                        stall_t = 0.0
+                    else:
+                        self._stalled = True
+                        if not stall_t:
+                            stall_t = now
+                        waited = int(now - stall_t)
+                        peers = int(getattr(self, "_peers", 0) or 0)
+                        seeds = int(getattr(self, "_seeds", 0) or 0)
+                        if waited >= 8:
+                            if peers and seeds <= 0:
+                                self.note = ("已连接 %d 个节点，但做种者为 0，没人发数据"
+                                             " · 已等待 %d 秒" % (peers, waited))
+                            elif peers:
+                                self.note = ("做种者 %d 个，但没在发数据"
+                                             " · 已等待 %d 秒" % (seeds, waited))
+                            else:
+                                self.note = ("还没连上任何节点（tracker 无响应）"
+                                             " · 已等待 %d 秒" % waited)
+                        if waited >= 180:
+                            tries = int(getattr(self, "_retry_n", 0) or 0)
+                            if tries < 3:
+                                self._retry_n = tries + 1
+                                self.status = "waiting"
+                                self.speed = 0.0
+                                self.note = ("90 秒没有收到任何数据，正在第 %d 次重连…"
+                                             % (tries + 1))
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
+                                return
+                            self.status = "error"
+                            self.speed = 0.0
+                            self.error = ("长时间没有任何数据（已自动重连 3 次）。"
+                                          "这个种子现在可能没有人做种，"
+                                          "换一个有源的种子，或稍后点「重试」再来。")
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                            return
                 ln = (ln or "").strip()
                 if not ln:
                     continue
                 m = ARIA_LINE.search(ln)
                 if m:
                     gid, dn, dnu, tt, ttu, pct, cn, dl, dlu, eta = m.groups()
+                    if "Checksum:" not in ln:
+                        self._checking = False
                     self.gid = gid
                     t = aria_bytes(tt, ttu)
                     if t > 0:
                         self.total = t
+                    try:
+                        dref = aria_bytes(dn, dnu)
+                        if dref > 0:
+                            self._dl_ref = dref
+                    except Exception:
+                        pass
                     if cn:
-                        self.note = "内置 aria2 引擎 · %s 个连接" % cn
-                    else:
+                        try:
+                            self._peers = int(cn)
+                        except Exception:
+                            self._peers = 0
+                        sd = re.search(r"SD:(\d+)", ln)
+                        try:
+                            self._seeds = int(sd.group(1)) if sd else 0
+                        except Exception:
+                            self._seeds = 0
+                        if not getattr(self, "_stalled", False):
+                            self.note = ("内置 aria2 引擎 · 节点 %s · 做种者 %s"
+                                         % (cn, getattr(self, "_seeds", 0)))
+                    elif not getattr(self, "_stalled", False):
                         self.note = "内置 aria2 引擎 · 正在下载"
                     continue
                 if ln.startswith("FILE: "):
@@ -2005,9 +2238,7 @@ class BtTask(object):
             self.finished = time.time()
             self.speed = 0
             try:
-                if CFG_CACHE.get("sound", True):
-                    import winsound
-                    winsound.MessageBeep(0x00000040)
+                play_done_sound()
             except Exception:
                 pass
         except Exception:
@@ -2202,7 +2433,7 @@ class Row(object):
         self.b_del = self._mkbtn(btns, "删除", self.on_delete, color=SUB)
 
         self.bar = tk.Canvas(self.f, height=4, bg=CARD, highlightthickness=0)
-        self.bar.grid(row=1, column=1, sticky="ew", pady=(7, 0))
+        self.bar.grid(row=1, column=1, sticky="ew", pady=(7, 0), padx=(0, 16))
         self.bar.bind("<Configure>", lambda e: self.draw())
 
         self.info = tk.Label(self.f, text="", bg=CARD, fg=SUB, anchor="w",
@@ -2419,6 +2650,72 @@ class DoneRow(object):
             messagebox.showerror("打开失败", str(e))
 
 
+def enable_file_drop(hwnd, on_paths):
+    """让窗口接受从资源管理器拖进来的文件（经典 WM_DROPFILES 方式，无第三方依赖）
+
+    on_paths 必须是一个 list：窗口过程里只把路径塞进去，不调用任何 Tk 接口
+    （在 Tcl 事件循环里重入 Tk 会让 Python 的 GIL 状态错乱，直接崩进程）。
+    """
+    import ctypes
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    sh = ctypes.WinDLL("shell32", use_last_error=True)
+    LRES = ctypes.c_ssize_t
+    WNDPROC = ctypes.WINFUNCTYPE(LRES, ctypes.c_void_p, ctypes.c_uint,
+                                 ctypes.c_size_t, ctypes.c_ssize_t)
+    GWLP_WNDPROC = -4
+    WM_DROPFILES = 0x0233
+    H = ctypes.c_void_p
+
+    if hasattr(u32, "SetWindowLongPtrW"):
+        get_, set_ = u32.GetWindowLongPtrW, u32.SetWindowLongPtrW
+    else:
+        get_, set_ = u32.GetWindowLongW, u32.SetWindowLongW
+    get_.restype = LRES
+    get_.argtypes = [H, ctypes.c_int]
+    set_.restype = LRES
+    set_.argtypes = [H, ctypes.c_int, LRES]
+    sh.DragQueryFileW.restype = ctypes.c_uint
+    sh.DragQueryFileW.argtypes = [H, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_uint]
+    sh.DragFinish.argtypes = [H]
+    sh.DragAcceptFiles.argtypes = [H, ctypes.c_int]
+    u32.CallWindowProcW.restype = LRES
+    u32.CallWindowProcW.argtypes = [LRES, H, ctypes.c_uint, ctypes.c_size_t,
+                                    ctypes.c_ssize_t]
+
+    hw = H(hwnd)
+    old = get_(hw, GWLP_WNDPROC)
+
+    def _proc(h, msg, wp, lp):
+        if msg == WM_DROPFILES:
+            paths = []
+            try:
+                cnt = int(sh.DragQueryFileW(H(wp), 0xFFFFFFFF, None, 0))
+                for i in range(cnt):
+                    ln = int(sh.DragQueryFileW(H(wp), i, None, 0))
+                    buf = ctypes.create_unicode_buffer(ln + 1)
+                    sh.DragQueryFileW(H(wp), i, buf, ln + 1)
+                    if buf.value:
+                        paths.append(buf.value)
+            except Exception:
+                pass
+            try:
+                sh.DragFinish(H(wp))
+            except Exception:
+                pass
+            if paths:
+                try:
+                    on_paths.extend(paths)
+                except Exception:
+                    pass
+            return 0
+        return u32.CallWindowProcW(LRES(old), h, msg, wp, lp)
+
+    proc = WNDPROC(_proc)
+    set_(hw, GWLP_WNDPROC, ctypes.cast(proc, ctypes.c_void_p).value)
+    sh.DragAcceptFiles(hw, 1)
+    return proc, old
+
+
 class App(object):
     def __init__(self, root):
         self.root = root
@@ -2459,6 +2756,10 @@ class App(object):
                     self._set_cfg("takeover", True)
             except Exception:
                 pass
+        self._drop_hook = None
+        self._drop_q = []
+        self.root.after(200, self._enable_drop)
+        self.root.after(800, self._drop_poll)
         self.root.after(600, self._tick)
 
     def apply_titlebar_theme(self):
@@ -2891,6 +3192,7 @@ class App(object):
         cv = self.top_cv
         self._top_hover = None
         self._new_rect = (0, 0, 0, 0)
+        self._seed_rect = (0, 0, 0, 0)
         self._paste_rect = (0, 0, 0, 0)
         self.url_var = tk.StringVar()
         self.url_ent = tk.Entry(cv, textvariable=self.url_var, bg=CARD2, fg=SUB,
@@ -2923,8 +3225,16 @@ class App(object):
             c.create_text(x0 + nw / 2.0, y0 + nh / 2.0, text="＋  新建", fill="#ffffff",
                           font=fnt(9, True))
             self._new_rect = (x0, y0, x0 + nw, y0 + nh)
+            sw = 104
+            sx0 = x0 + nw + 10
+            hovs = (self._top_hover == "seed")
+            round_rect(c, sx0, y0, sx0 + sw, y0 + nh, 8,
+                       HOVER if hovs else CARD2)
+            c.create_text(sx0 + sw / 2.0, y0 + nh / 2.0, text="导入种子",
+                          fill=accent() if hovs else TEXT, font=fnt(9))
+            self._seed_rect = (sx0, y0, sx0 + sw, y0 + nh)
             pw = 104
-            ex0 = x0 + nw + 14
+            ex0 = sx0 + sw + 12
             px1 = w - 22 - pw
             if px1 - ex0 < 200:
                 px1 = ex0 + 200
@@ -2952,6 +3262,8 @@ class App(object):
     def _toolbar_click(self, e):
         if self._in_rect(e, getattr(self, "_new_rect", None)):
             self.new_task_dialog()
+        elif self._in_rect(e, getattr(self, "_seed_rect", None)):
+            self.import_torrent()
         elif self._in_rect(e, getattr(self, "_paste_rect", None)):
             self.paste_add()
 
@@ -2960,6 +3272,8 @@ class App(object):
         if e is not None:
             if self._in_rect(e, getattr(self, "_new_rect", None)):
                 k = "new"
+            elif self._in_rect(e, getattr(self, "_seed_rect", None)):
+                k = "seed"
             elif self._in_rect(e, getattr(self, "_paste_rect", None)):
                 k = "paste"
         if k != getattr(self, "_top_hover", None):
@@ -3050,7 +3364,8 @@ class App(object):
             self.empty_title = tk.Label(self.empty, text="还没有下载任务", bg=PAGE,
                                         fg=SUB, font=fnt(10))
             self.empty_title.pack()
-            tk.Label(self.empty, text="点左上角「新建」，或把链接粘到输入框按回车",
+            tk.Label(self.empty, text="点左上角「新建」，或把链接粘到输入框按回车，"
+                     "也可以直接把 .torrent 拖进来",
                      bg=PAGE, fg=MUTED, font=fnt(8)).pack(pady=(6, 0))
 
         self.show_tab("downloading")
@@ -3064,7 +3379,7 @@ class App(object):
             w = c.winfo_width()
             if w < 160:
                 return
-            x = 0
+            x = 14
             for key in self._tab_order:
                 it = self.tabs[key]
                 on = (key == getattr(self, "tab", None))
@@ -3080,13 +3395,13 @@ class App(object):
                 x += tw + 28
             c.create_line(0, 54, w, 54, fill=LINE, width=1)
             cy = 76
-            sid = c.create_text(0, cy, text=getattr(self.tab_speed, "_text", "0 B/s") or "",
+            sid = c.create_text(14, cy, text=getattr(self.tab_speed, "_text", "0 B/s") or "",
                                 anchor="w", fill=TEXT, font=("Consolas", 13, "bold"),
                                 tags=("headspeed",))
             bb = c.bbox(sid) or (0, 0, 40, 0)
             c.create_text(bb[2] + 8, cy + 1, text="当前速度", anchor="w",
                           fill=MUTED, font=fnt(8))
-            bx = w
+            bx = w - 14
             for key, text in (("resume", "全部继续"), ("pause", "全部暂停")):
                 tw = 62
                 x0 = bx - tw
@@ -3153,7 +3468,8 @@ class App(object):
                 smooth=1, fill=CARD, outline="", tags="herotxt")
             cv.create_text(x, cy - 11, text=getattr(self, "_hero_cap", "还没有下载任务"),
                            fill=TEXT, font=fnt(10), tags="herotxt")
-            cv.create_text(x, cy + 16, text="点左上角「新建」，或把链接粘到输入框按回车",
+            cv.create_text(x, cy + 16, text="点左上角「新建」，或把链接粘到输入框按回车，"
+                           "也可以直接把 .torrent 拖进来",
                            fill=SUB, font=fnt(8), tags="herotxt")
         except Exception:
             pass
@@ -3681,6 +3997,81 @@ class App(object):
                 pass
 
     # ---------------- 任务操作 ----------------
+    def _enable_drop(self):
+        """把窗口注册成文件拖放目标（一次就够）"""
+        if getattr(self, "_drop_hook", None):
+            return
+        try:
+            import ctypes
+            if not hasattr(self, "_drop_q"):
+                self._drop_q = []
+            hwnd = self.root.winfo_id()
+            par = ctypes.windll.user32.GetParent(hwnd)
+            if par:
+                hwnd = par
+            self._drop_hook = enable_file_drop(hwnd, self._drop_q)
+        except Exception:
+            self._drop_hook = None
+
+    def _drop_poll(self):
+        """在主线程里取拖拽进来的路径（窗口过程只入队，这里才动界面）"""
+        q = getattr(self, "_drop_q", None)
+        try:
+            if q:
+                items = q[:]
+                del q[:]
+                if items:
+                    self.drop_files(items)
+        except Exception:
+            pass
+        try:
+            self.root.after(400, self._drop_poll)
+        except Exception:
+            pass
+
+    def drop_files(self, paths):
+        """窗口里拖进来的文件：.torrent 直接建任务"""
+        files = [p for p in (paths or []) if str(p).lower().endswith(".torrent")]
+        if not files:
+            self.set_status("只支持把 .torrent 种子文件拖进来")
+            self.root.bell()
+            return
+        proto = self.cfg.get("proto") or {}
+        if not proto.get("bt", True):
+            if not messagebox.askyesno(
+                    "BT 下载已关闭",
+                    "设置 → 下载 里「BT 下载」是关闭状态。\n仍要导入并开始这些种子吗？"):
+                return
+        self.set_status("已接收拖入的 %d 个种子" % len(files))
+        self.add_urls(files, force=True)
+
+    def import_torrent(self):
+        """手动导入本地 BT 种子（.torrent）"""
+        proto = self.cfg.get("proto") or {}
+        if not proto.get("bt", True):
+            if not messagebox.askyesno(
+                    "BT 下载已关闭",
+                    "设置 → 下载 里「BT 下载」是关闭状态。\n仍要导入并开始这个种子吗？"):
+                return
+        try:
+            init = os.path.join(os.path.expanduser("~"), "Downloads")
+            if not os.path.isdir(init):
+                init = BASE_DIR
+        except Exception:
+            init = BASE_DIR
+        paths = filedialog.askopenfilenames(
+            title="选择 BT 种子文件", initialdir=init,
+            filetypes=[("BT 种子文件", "*.torrent"), ("所有文件", "*.*")])
+        if not paths:
+            return
+        if isinstance(paths, str):
+            paths = [paths]
+        files = [p for p in paths if str(p).lower().endswith(".torrent")]
+        if not files:
+            messagebox.showinfo("不是种子文件", "请选择 .torrent 文件")
+            return
+        self.add_urls(files, force=True)
+
     def new_task_dialog(self):
         DlgNew(self)
 
@@ -3750,9 +4141,19 @@ class App(object):
                     skip.append("已关闭「传统下载」")
                     continue
             if k in ("magnet", "torrent"):
-                nm = magnet_name(u) if k == "magnet" else re.sub(
-                    r"\.torrent$", "", guess_name(u), flags=re.I)
-                nm = safe_name(nm or "BT任务")
+                local = (k == "torrent" and not re.match(r"(?i)^https?://", u))
+                if local:
+                    if not os.path.isfile(u):
+                        skip.append("种子文件不存在：%s"
+                                    % os.path.basename(u.replace("/", "\\")))
+                        continue
+                    base = torrent_name(u) or os.path.splitext(
+                        os.path.basename(u.replace("/", "\\")))[0]
+                elif k == "torrent":
+                    base = re.sub(r"\.torrent$", "", guess_name(u), flags=re.I)
+                else:
+                    base = magnet_name(u)
+                nm = safe_name(base or "BT任务")
                 t = BtTask(u, os.path.join(folder, nm), nm,
                            conns=int(self.cfg.get("conns", 16)),
                            limiter=self.limiter, status="waiting")
@@ -4020,9 +4421,21 @@ class App(object):
         for t in self.tasks:
             dt = now - t._last_t
             if dt >= 0.4:
-                t.speed = max(0.0, (t.downloaded - t._last_dl) / dt) if t.status == "running" else 0.0
+                # 瞬时值只用来做平均：BT 分片是成块到达的，直接显示瞬时值就会
+                # 一会儿 0 B/s、一会儿满速，来回闪
+                raw = max(0.0, (t.downloaded - t._last_dl) / dt) \
+                    if t.status == "running" else 0.0
                 t._last_dl = t.downloaded
                 t._last_t = now
+                hist = getattr(t, "_spd_hist", None)
+                if hist is None:
+                    hist = t._spd_hist = []
+                hist.append(raw)
+                if len(hist) > 12:
+                    del hist[:-12]
+                avg = sum(hist) / float(len(hist)) if hist else 0.0
+                # 平均下来还有 1 KB/s 以上就不显示 0，避免闪来闪去
+                t.speed = 0.0 if avg < 1024 else avg
         self._schedule()
         total = sum(t.speed for t in self.tasks)
         self.speed_lbl.configure(text="%s/s" % human_size(total))
@@ -4144,6 +4557,7 @@ class App(object):
             ARIA.stop()
         except Exception:
             pass
+        kill_aria2()      # 关窗时把 aria2 收干净，避免下次启动互相抢文件
         try:
             self.root.destroy()
         except Exception:
@@ -4289,35 +4703,83 @@ class DlgTypes(tk.Toplevel):
 
 
 # ---------------- 命令行自测 ----------------
-def cli(url, outdir):
+def cli(url, outdir, secs=900):
     os.makedirs(outdir, exist_ok=True)
-    name = guess_name(url)
-    path = os.path.join(outdir, name)
+    k = link_kind(url)
     lim = TokenBucket(0)
-    t = Task(url, path, name, conns=16, limiter=lim, status="waiting")
+    if k in ("magnet", "torrent"):
+        if k == "magnet":
+            nm = magnet_name(url)
+        else:
+            nm = torrent_name(url) or os.path.splitext(
+                os.path.basename(url.replace("/", "\\")))[0]
+        nm = safe_name(nm or "BT任务")
+        path = os.path.join(outdir, nm)
+        t = BtTask(url, path, nm, conns=16, limiter=lim, status="waiting")
+    else:
+        path = os.path.join(outdir, guess_name(url))
+        t = Task(url, path, guess_name(url), conns=16, limiter=lim,
+                 status="waiting")
     print("URL :", url)
-    print("->", path)
+    print("类型:", k, "->", path)
     t0 = time.time()
     t.start()
     last = 0
     while t.status == "running":
         time.sleep(1)
-        if time.time() - t0 > 900:
+        if time.time() - t0 > secs:
             t.pause()
             print("超时退出")
             break
         d = t.downloaded
-        print("  %s / %s  %.1f MB/s  %d 片  %s" % (
-            human_size(d), human_size(t.total), (d - last) / 1048576.0,
-            len(t.segs), t.note))
+        print("  %s / %s  %.1f MB/s  %s" % (
+            human_size(d), human_size(t.total), (d - last) / 1048576.0, t.note))
         last = d
     print("状态:", t.status, "错误:", t.error, "备注:", t.note)
-    size = os.path.getsize(t.path) if os.path.exists(t.path) else 0
+    if k in ("magnet", "torrent"):
+        size = t._folder_size()
+    else:
+        size = os.path.getsize(t.path) if os.path.exists(t.path) else 0
     print("耗时: %.1fs  文件大小: %s" % (time.time() - t0, human_size(size)))
     return 0 if t.status == "done" else 1
 
 
+def _log_path(name):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+    except Exception:
+        pass
+    return os.path.join(DATA_DIR, name)
+
+
+def install_crash_logging():
+    """把未捕获异常、线程异常、原生崩溃都写进 data 目录，方便排查"""
+    try:
+        import faulthandler
+        f = open(_log_path("crash.log"), "ab", buffering=0)
+        faulthandler.enable(f)
+    except Exception:
+        pass
+
+    def _hook(t, v, tb):
+        try:
+            with io.open(_log_path("error.log"), "a", encoding="utf-8") as f:
+                f.write("\n[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
+                                          "".join(traceback.format_exception(t, v, tb))))
+        except Exception:
+            pass
+
+    sys.excepthook = _hook
+    try:
+        def _thook(args):
+            _hook(args.exc_type, args.exc_value, args.exc_traceback)
+        threading.excepthook = _thook
+    except Exception:
+        pass
+
+
 def main():
+    install_crash_logging()
     try:
         import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -4327,17 +4789,30 @@ def main():
         i = sys.argv.index("--cli")
         url = sys.argv[i + 1]
         outdir = sys.argv[i + 2] if len(sys.argv) > i + 2 else os.path.join(BASE_DIR, "test_out")
-        sys.exit(cli(url, outdir))
+        try:
+            secs = int(sys.argv[i + 3])
+        except Exception:
+            secs = 900
+        sys.exit(cli(url, outdir, secs))
     pending = [a for a in sys.argv[1:]
                if not a.startswith("--") and link_kind(a) != "bad"]
     # 已经有千羽在跑：把这次带来的链接塞进收件箱后退出，避免两个实例抢同一份任务表
     if not take_single_instance():
         return
+    kill_aria2()          # 清上次异常退出留下的 aria2 孤儿
     root = tk.Tk()
     app = App(root)
     if pending:
         root.after(500, lambda: app.add_urls(pending))
-    root.mainloop()
+    try:
+        root.mainloop()
+    except Exception:
+        try:
+            with io.open(_log_path("error.log"), "a", encoding="utf-8") as f:
+                f.write("\n[%s] mainloop 异常\n%s" % (
+                    time.strftime("%Y-%m-%d %H:%M:%S"), traceback.format_exc()))
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

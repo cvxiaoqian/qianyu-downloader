@@ -1,6 +1,6 @@
 # 千羽下载器 · Qianyu Downloader
 
-> **下载 / Download**：[Release v3.0 · Windows x64 安装包](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest)　｜　免安装版直接取仓库里的 `千羽下载器.exe`
+> **下载 / Download**：[Release v3.2 · Windows x64 安装包](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest)　（安装包在 Release 里拆成 .001 / .002 两卷，下载同目录的 `merge-and-install.bat` 双击即可合并安装）　｜　免安装版直接取仓库里的 `千羽下载器.exe`
 
 轻量多协议下载客户端，Python + Tkinter 单文件实现，Windows 下可打包为免安装 exe。
 A lightweight multi-protocol download client built with Python + Tkinter, packaged as a portable single-file exe for Windows.
@@ -11,6 +11,16 @@ A lightweight multi-protocol download client built with Python + Tkinter, packag
 
 ### 项目简介
 千羽下载器是一个自制桌面下载工具：界面用 Tkinter 自绘（无系统标题栏），下载核心基于多线程分片 + 断点续传；BT / 磁力交给内置开源引擎 aria2c，eMule（ed2k）交给内置开源引擎 aMule 3.2.0。全程不调用迅雷等商业客户端。
+
+### 最近更新（v3.2）
+- 下载完成提示音：内置 2 秒 `done.mp3`，HTTP / FTP / 磁力 / BT 完成后自动播放，可在设置里关闭
+- 新增「导入种子」按钮（支持多选）与 `.torrent` 拖拽下载（Windows 原生拖放，无第三方依赖）
+- 修复下载超一分钟无响应（校验阶段不再被误判为卡住，重连阈值 180 秒）
+- 修复任务不动 / 速度反复 0 B/s（启动、任务启动前、退出时清理 aria2 孤儿进程，避免多进程争抢同一批文件）
+- 修复 BT 进度虚高（只显示 aria2 自报字节）、速度显示改为 5 秒滑动平均
+- BT 端口改为 6881–6999 自选，避免并发端口冲突报「资源不存在」
+- 新增崩溃日志 `data/crash.log`、`data/error.log`
+- 卸载完成后自动关闭窗口并删除安装目录（含卸载程序本体）
 
 ### 主要功能
 - 传统下载：HTTP / HTTPS / FTP 直链，多线程分片、断点续传、真实字节校验（下成 0 字节直接报错）
@@ -43,7 +53,7 @@ qianyu-downloader/
 
 ### 未入库的两个大件
 - `amule/`：eD2k 引擎，官方 aMule 3.2.0 Windows x64 便携版，解压后保持 `amule\amule-portable-x64\bin\` 结构（里面需有 `amuled.exe`、`amulecmd.exe`）
-- `安装包/`：安装与卸载程序产物（约 78 MB），体积过大不入仓，已在 [Release v3.0](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest) 分发
+- `安装包/`：安装与卸载程序产物（约 78 MB），体积过大不入仓，已在 [Release v3.2](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest) 分发
 
 > 没有 `amule/` 时程序不会假激活：ed2k 任务会红字提示「缺少内置 eD2k 引擎」。
 
@@ -70,11 +80,11 @@ pyinstaller --noconfirm --onefile --windowed --name "QianyuDownloader" --icon ap
 ```
 
 ### Download
-See [Release v3.0](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest) for the Windows x64 installer, or grab the portable `千羽下载器.exe` from this repository.
+See [Release v3.2](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest) for the Windows x64 installer, or grab the portable `千羽下载器.exe` from this repository.
 
 ### Not committed
 - `amule/`: the eD2k engine — official aMule 3.2.0 Windows x64 portable build, keep the `amule\amule-portable-x64\bin\` layout (`amuled.exe`, `amulecmd.exe`)
-- `安装包/`: installer / uninstaller output (~78 MB), distributed through [Release v3.0](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest)
+- `安装包/`: installer / uninstaller output (~78 MB), distributed through [Release v3.2](https://github.com/cvxiaoqian/qianyu-downloader/releases/latest)
 
 > Without `amule/` the app does not fake anything: ed2k tasks report “missing built-in eD2k engine” in red.
 
